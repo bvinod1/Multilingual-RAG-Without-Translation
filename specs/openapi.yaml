@@ -1,0 +1,289 @@
+openapi: "3.1.0"
+
+info:
+  title: Multilingual RAG API
+  version: "1.0.0"
+  description: >
+    Cross-lingual retrieval-augmented generation chatbot.
+    Users query in any language; documents may be in any language.
+    No translation occurs at any stage — cross-lingual understanding is
+    achieved entirely through multilingual models.
+
+servers:
+  - url: http://localhost:8000
+    description: Local development
+
+paths:
+
+  /chat:
+    post:
+      summary: Ask a question in any language
+      description: >
+        Embeds the query using the multilingual embedding model, retrieves
+        semantically similar chunks from the shared vector store (regardless
+        of chunk language), reranks candidates, and generates an answer using
+        the multilingual LLM. The LLM is instructed to respond in the same
+        language as the query.
+      operationId: chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatRequest"
+            example:
+              query: "Quelle est la capitale de la France?"
+              top_k: 3
+      responses:
+        "200":
+          description: Successful answer in the user's query language
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatResponse"
+              example:
+                answer: "La capitale de la France est Paris."
+                sources:
+                  - content: "Paris is the capital and most populous city of France."
+                    source_file: "europe-capitals.txt"
+                    language: "en"
+                    relevance_score: 0.94
+                detected_query_language: "fr"
+                latency_ms: 3241.7
+        "422":
+          description: Validation error — empty query or invalid top_k
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationError"
+        "500":
+          description: Internal pipeline error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /ingest:
+    post:
+      summary: Ingest documents into the multilingual vector store
+      description: >
+        Accepts one or more uploaded files in any language. Each file is
+        decoded, language-detected, chunked using the appropriate script-family
+        strategy (CJK / RTL / Latin), embedded with the multilingual embedding
+        model, and stored in the single shared ChromaDB collection.
+      operationId: ingest
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/IngestRequest"
+      responses:
+        "200":
+          description: Ingestion completed successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestResponse"
+              example:
+                chunks_indexed: 47
+                languages_detected: ["en", "fr", "ja"]
+        "422":
+          description: Validation error — no files provided or empty file
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationError"
+        "500":
+          description: Ingestion pipeline error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /health:
+    get:
+      summary: Health check
+      description: Returns the operational status of the API service.
+      operationId: health
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: "ok"
+
+components:
+  schemas:
+
+    ChatRequest:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: >
+            User question in any human language. Must not be empty.
+          example: "Quelle est la capitale de la France?"
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 20
+          default: 5
+          description: >
+            Number of source chunks to return with the answer. Retrieval
+            fetches 2× this value before reranking narrows to top_k.
+          example: 3
+        session_id:
+          type: string
+          maxLength: 64
+          nullable: true
+          description: >
+            Optional client-side session identifier. Not used server-side
+            in v1; reserved for future session persistence.
+          example: "session-abc123"
+
+    ChatResponse:
+      type: object
+      required:
+        - answer
+        - sources
+        - detected_query_language
+        - latency_ms
+      properties:
+        answer:
+          type: string
+          description: >
+            LLM-generated answer grounded in retrieved context. Always
+            in the same language as the user's query.
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/Source"
+          description: >
+            Ordered list of source chunks used as context for the answer
+            (most relevant first by rerank score).
+        detected_query_language:
+          type: string
+          description: >
+            ISO 639-1 language code detected from the query text
+            (e.g., "fr", "ar", "ja"). "unknown" if detection fails.
+          example: "fr"
+        latency_ms:
+          type: number
+          format: float
+          description: >
+            Wall-clock time in milliseconds from request receipt to
+            response sent, covering the full retrieval + rerank +
+            generation pipeline.
+          example: 3241.7
+
+    Source:
+      type: object
+      required:
+        - content
+        - source_file
+        - language
+        - relevance_score
+      properties:
+        content:
+          type: string
+          description: The chunk text used as context.
+        source_file:
+          type: string
+          description: Filename of the document this chunk came from.
+          example: "europe-capitals.txt"
+        language:
+          type: string
+          description: >
+            ISO 639-1 language code of the chunk (may differ from the
+            query language — this is expected in cross-lingual retrieval).
+          example: "en"
+        relevance_score:
+          type: number
+          format: float
+          description: >
+            Reranker cross-encoder score for this chunk against the query.
+            Higher values indicate greater relevance. Used for ordering
+            sources and for retrieval quality auditing.
+          example: 0.94
+
+    IngestRequest:
+      type: object
+      required:
+        - files
+      properties:
+        files:
+          type: array
+          items:
+            type: string
+            format: binary
+          description: >
+            One or more document files to ingest. Supported formats: .txt
+            (plain text), .pdf (with embedded text). Files are decoded as
+            UTF-8 with encoding errors ignored.
+
+    IngestResponse:
+      type: object
+      required:
+        - chunks_indexed
+        - languages_detected
+      properties:
+        chunks_indexed:
+          type: integer
+          minimum: 0
+          description: >
+            Total number of non-empty chunks successfully embedded and
+            stored in the vector collection across all uploaded files.
+          example: 47
+        languages_detected:
+          type: array
+          items:
+            type: string
+          description: >
+            Deduplicated list of ISO 639-1 language codes detected across
+            all chunks indexed in this request.
+          example: ["en", "fr", "ja"]
+
+    HealthResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: ["ok"]
+          description: Indicates the service is running and healthy.
+
+    ValidationError:
+      type: object
+      properties:
+        detail:
+          type: array
+          items:
+            type: object
+            properties:
+              loc:
+                type: array
+                items:
+                  type: string
+              msg:
+                type: string
+              type:
+                type: string
+
+    ErrorResponse:
+      type: object
+      required:
+        - detail
+      properties:
+        detail:
+          type: string
+          description: Human-readable error description in English.
+          example: "Vector store unavailable"
